@@ -14,6 +14,14 @@ root, out_dir, train_roots = os.path.abspath(sys.argv[1]), os.path.abspath(sys.a
 CAP = int(os.environ.get("CAP", "90"))
 SEED = int(os.environ.get("SEED", "0"))
 QUAL_CAP = int(os.environ.get("QUAL_CAP", "15"))
+# v6 추가 부류(주제당 상한, 별도 난수): 키워드 정답 / 짧은 이름 / 구제 자리. 같은 키워드 정답은 주제당 KW_SAME_CAP 개까지
+EXTRA_CAPS = {"keyword": int(os.environ.get("KW_CAP", "0")), "short": int(os.environ.get("SHORT_CAP", "0")),
+              "rescue": int(os.environ.get("RESCUE_CAP", "0"))}
+KW_SAME_CAP = int(os.environ.get("KW_SAME_CAP", "3"))
+
+
+def gclass(s):
+    return s.get("gclass") or ("rescue" if s.get("rescued") else None)
 SRC_ROOT = os.path.abspath(os.environ.get("FRESH_SRC", os.path.expanduser("~/work/clangd-rerank/eval_src_fresh")))
 TEST_LIBS = re.compile(r"(^|/)(fmt/|format\.(h|cc)|CLI11?\.hpp|CLI/|lz4(hc|frame)?\.(c|h)|entt(/|\.hpp)|cxxopts\.hpp)", re.I)
 EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hh", ".hxx", ".inl", ".ipp")
@@ -66,17 +74,36 @@ os.makedirs(out_dir, exist_ok=True)
 sub = []
 qrng = random.Random(f"qual:{SEED}")
 for t, ss in sorted(by_topic.items()):
+    xs = [s for s in ss if gclass(s)]
+    ss = [s for s in ss if not gclass(s)]
     qs = [s for s in ss if s.get("kind") == "qual"]
     ss = [s for s in ss if s.get("kind") != "qual"]
     rng.shuffle(ss)
     qrng.shuffle(qs)
-    pick = sorted(ss[:CAP] + qs[:QUAL_CAP], key=lambda s: (s["project"], s["file"], s["line"], s["col"]))
+    extra = []
+    xrng = random.Random(f"extra:{SEED}:{t}")
+    for cls, cap in EXTRA_CAPS.items():
+        pool = [s for s in xs if gclass(s) == cls]
+        xrng.shuffle(pool)
+        same, got = collections.Counter(), []
+        for s in pool:
+            if len(got) >= cap:
+                break
+            if cls == "keyword":
+                if same[s["gold"]] >= KW_SAME_CAP:
+                    continue
+                same[s["gold"]] += 1
+            got.append(s)
+        extra += got
+    pick = sorted(ss[:CAP] + qs[:QUAL_CAP] + extra, key=lambda s: (s["project"], s["file"], s["line"], s["col"]))
     dropped["over_cap"] += max(0, len(ss) - CAP) + max(0, len(qs) - QUAL_CAP)
     sub += pick
     st = stats[t]
     st["pos"] = len(pick)
     for s in pick:
         st[s.get("kind", "ident")] += 1
+        if gclass(s):
+            st[gclass(s)] += 1
 with open(os.path.join(out_dir, "samples.jsonl"), "w") as f:
     for s in sub:
         f.write(json.dumps(s) + "\n")
@@ -88,7 +115,8 @@ for t, st in sorted(stats.items(), key=lambda x: -x[1]["pos"]):
     lines.append(f"{t:<19}{st['proj']:>5}{st['raw']:>8}{n:>6}{100*st['member']/max(1,n):>9.1f}{100*st['scope']/max(1,n):>8.1f}")
     tot.update(st)
 n = tot["pos"]
-lines.append(f"합계 {tot['proj']}프로젝트 {len(by_topic)}주제 유효 {tot['raw']}위치 → 채택 {n}위치 (member {100*tot['member']/max(1,n):.1f}%, scope {100*tot['scope']/max(1,n):.1f}%, qual {100*tot['qual']/max(1,n):.1f}%)")
+lines.append(f"합계 {tot['proj']}프로젝트 {len(by_topic)}주제 유효 {tot['raw']}위치 → 채택 {n}위치 (member {100*tot['member']/max(1,n):.1f}%, scope {100*tot['scope']/max(1,n):.1f}%, qual {100*tot['qual']/max(1,n):.1f}%, "
+             f"keyword {tot['keyword']}, short {tot['short']}, rescue {tot['rescue']}; 상한 {EXTRA_CAPS})")
 lines.append(f"제외: 시험 라이브러리 파일 {dropped['test_lib_file']}, 학습 소스와 내용 중복 {dropped['dup_with_train']}, 상한 초과 {dropped['over_cap']} (CAP={CAP}, QUAL_CAP={QUAL_CAP}, SEED={SEED})")
 open(os.path.join(out_dir, "summary.txt"), "w").write("\n".join(lines) + "\n")
 print("\n".join(lines))

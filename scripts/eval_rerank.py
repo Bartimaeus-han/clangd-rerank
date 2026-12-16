@@ -15,6 +15,16 @@
   EVAL_PER_FILE 파일당 유효 샘플 상한 (기본 50)
   CAND_KEY      name(기본): 같은 이름 후보는 하나로 묶는다(v1~v4 데이터).
                 insert: 실제로 들어가는 글(한정자 포함, 예 std::string / std::pmr::string)이 다르면 다른 후보로 남긴다(v5).
+  EVAL_SNIPPET_KEY  1이면 스니펫 후보(if/for/while/new/delete ...)의 열쇠를 라벨(구조 설명)로 한다(v6).
+                예: 범위 for 와 일반 for 가 'for' 하나로 합쳐지지 않고 따로 남는다. clangd_rerank_proxy.py 의 RERANK_SNIPPET_KEY 와 같아야 한다.
+  EVAL_KW_PER_FILE / EVAL_SHORT_PER_FILE  파일당 키워드 정답 / 짧은 이름(3글자 미만) 정답 자리 상한 (기본 0 = 안 모음, v6).
+                접두어 단계는 이름 길이보다 짧은 것만(0~2글자). 별도 난수로 뽑아 기존 자리의 '후보 위치' 뽑기는 건드리지 않는다.
+                단 EVAL_SNIPPET_KEY 를 켜면 후보 열쇠 수가 늘어 MAX_CANDS(255) 경계가 달라지므로, 기존 자리 중 경계에 걸린 몇 곳은
+                남고 빠지는 것이 v5 와 달라진다(같은 시점 비교 기준 822곳 중 일부). 또 clangd·헤더 변화로 같은 설정도 시점마다 조금 다르다.
+  EVAL_FULL_LEVEL   1이면 이름을 끝까지 친 단계도 만든다(정답이 다른 후보의 접두어일 때만, 예 int 를 다 쳤는데 int32_t 가 있음, v6).
+                단계 열쇠는 이름 길이(str), 자리에 full_k 로 표시.
+  EVAL_RESCUE_PER_FILE  파일당 '구제 자리' 상한 (기본 0). 일반 자리 중 0글자 등 일부 단계에서만 정답이 후보에 없어 버려지던 자리를
+                남은 단계만으로 남긴다(rescued=true). 기존 자리 수(상한)에는 세지 않는다(v6).
   EVAL_QUAL_PER_FILE  파일당 qual 자리 상한 (기본 0 = 안 모음). qual 자리: 소스의 `a::b::name` 을 지우고
                 `name` 접두어만 1·2·3글자 친 상황. 정답은 소스에 쓰인 한정 이름 그대로(`a::b::name`). 기존 자리 뽑기와 다른 난수를 써서
                 기존 자리는 v4 때와 같게 뽑힌다.
@@ -37,6 +47,12 @@ CAND_KEY = os.environ.get("CAND_KEY", "name")
 QUAL_PER_FILE = int(os.environ.get("EVAL_QUAL_PER_FILE", "0"))
 QUALIFIER = re.compile(r"(?:[A-Za-z_]\w*::)+$")
 CTX_BEFORE, CTX_AFTER = 80, (0 if TOPDOWN else 10)
+SNIPPET_KEY = os.environ.get("EVAL_SNIPPET_KEY") == "1"
+KW_PER_FILE = int(os.environ.get("EVAL_KW_PER_FILE", "0"))
+SHORT_PER_FILE = int(os.environ.get("EVAL_SHORT_PER_FILE", "0"))
+FULL_LEVEL = os.environ.get("EVAL_FULL_LEVEL") == "1"
+RESCUE_PER_FILE = int(os.environ.get("EVAL_RESCUE_PER_FILE", "0"))
+unresolved = {"n": 0}  # 키워드 정답 변형(for/new/delete)을 못 정해 버린 단계 수
 
 KEYWORDS = set("""alignas alignof and asm auto bitand bitor bool break case catch char char8_t char16_t
 char32_t class compl concept const consteval constexpr constinit const_cast continue co_await co_return
@@ -47,8 +63,9 @@ struct switch template this thread_local throw true try typedef typeid typename 
 virtual void volatile wchar_t while override final""".split())
 
 
-def code_identifiers(src):
-    """주석, 문자열, 전처리 줄을 건너뛰고 (line, col, ident) 목록을 돌려준다."""
+def code_identifiers(src, keep_all=False):
+    """주석, 문자열, 전처리 줄을 건너뛰고 (line, col, ident) 목록을 돌려준다.
+    keep_all=False(기본): 3글자 이상이고 키워드가 아닌 것만(v1~v5 자리). True: 키워드·짧은 이름도 포함(v6 추가 자리용)."""
     out = []
     lines = src.split("\n")
     in_block = False
@@ -80,7 +97,7 @@ def code_identifiers(src):
             if m:
                 w = m.group(0)
                 prev = line[:i].rstrip()
-                if len(w) >= 3 and w not in KEYWORDS and not prev.endswith(("#", "'")):
+                if (keep_all or (len(w) >= 3 and w not in KEYWORDS)) and not prev.endswith(("#", "'")):
                     out.append((ln, i, w))
                 i += len(w)
                 continue
@@ -137,6 +154,8 @@ def cand_key(it, mode=None):
     """후보를 구분하는 열쇠. name: 이름(filterText). insert: 들어가는 글에서 인자·템플릿을 뗀 것(한정자 포함).
     clangd_rerank_proxy.py 의 cand_key 와 같아야 한다."""
     name = it.get("filterText") or it["label"].strip()
+    if SNIPPET_KEY and it.get("kind") == 15:  # 스니펫: 같은 이름(for)이라도 구조(범위 for / 일반 for)가 다르면 다른 후보
+        return it["label"].strip()
     if (mode or CAND_KEY) != "insert":
         return name
     t = (it.get("textEdit") or {}).get("newText") or it.get("insertText") or name
@@ -160,6 +179,70 @@ def candidates(result):
     return list(by_name.values())[:MAX_CANDS]
 
 
+def base_name(c):
+    return c.get("base") or c["name"]
+
+
+def resolve_gold(w, cands, after):
+    """키워드 정답 w 에 해당하는 후보 열쇠. 같은 이름 후보가 여럿이면(for/new/delete 변형, 키워드+스니펫) 소스의 뒤 글로 고른다.
+    after: 원문에서 키워드 바로 뒤 글(다음 몇 줄 포함). 못 고르면 None."""
+    same = [c for c in cands if base_name(c) == w]
+    if w in ("namespace", "using") and same:  # 스니펫이 하나뿐이어도 소스 형태와 맞는지 본다(별칭 / 블록 / using namespace)
+        alias = re.match(r"\s*\w+\s*=", after) is not None
+        usens = w == "using" and re.match(r"\s*namespace\b", after) is not None
+        def fits(c):
+            n = c["name"]
+            if c.get("kind") != "snippet":
+                return not alias and not usens
+            if usens:
+                return "namespace" in n[len(w):]
+            if alias:
+                return "=" in n
+            return "=" not in n and "namespace" not in n[len(w):]
+        want = [c for c in same if fits(c)]
+        if len(want) == 1:
+            return want[0]["name"]
+        unresolved["n"] += 1
+        return None
+    if len(same) <= 1:
+        return same[0]["name"] if same else None
+    if w == "for":
+        depth, kind = 0, None
+        i = after.find("(")
+        for j in range(i + 1 if i >= 0 else len(after), len(after)):
+            ch = after[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and ch == ";":
+                kind = "classic"
+                break
+            elif depth == 0 and ch == ":" and after[j - 1:j + 1] != "::" and after[j:j + 2] != "::":
+                kind = "range"
+                break
+        want = [c for c in same if (":" in c["name"] and ";" not in c["name"]) == (kind == "range")] if kind else []
+    elif w == "new":
+        arr = re.match(r"\s*[\w:]+\s*(<[^;(){}]*>)?\s*\[", after) is not None
+        want = [c for c in same if ("[" in c["name"]) == arr]
+    elif w == "delete":
+        arr = re.match(r"\s*\[\s*\]", after) is not None
+        want = [c for c in same if ("[" in c["name"]) == arr]
+    else:  # 키워드 항목 하나 + 스니펫: 키워드 그대로를 정답으로
+        want = [c for c in same if c.get("kind") == "keyword"]
+    if len(want) == 1:
+        return want[0]["name"]
+    unresolved["n"] += 1
+    return None
+
+
+def has_longer(w, cands):
+    """정답 이름 w 로 시작하는 더 긴 다른 후보가 있는가 (int 를 다 쳤는데 int32_t)."""
+    return any(base_name(c) != w and base_name(c).startswith(w) for c in cands)
+
+
 def qual_sites(lines, idents):
     """(줄, 한정자 시작 열, 마지막 이름, 한정 이름 전체). `x.a::b`, `::a::b` 처럼 앞에 다른 것이 붙은 경우는 뺀다."""
     out = []
@@ -179,6 +262,7 @@ def collect(out_dir):
     cd = Clangd()
     out = open(os.path.join(out_dir, "samples.jsonl"), "w")
     total_tried = total_kept = 0
+    extra_kept = {"kw": 0, "short": 0, "rescue": 0, "full": 0}
     for rel in FILES:
         path = os.path.join(ROOT, rel)
         uri = "file://" + path
@@ -192,53 +276,98 @@ def collect(out_dir):
             qrng = random.Random(f"qual:{rel}")
             picks += sorted((ln, qs, w, full, qs, QUAL_PER_FILE, "qual")
                             for ln, qs, w, full in qrng.sample(quals, min(QUAL_PER_FILE * 3, len(quals))))
-        kept_by = {None: 0, "qual": 0}
+        if KW_PER_FILE or SHORT_PER_FILE:  # v6: 키워드·짧은 이름 정답 자리. 역시 따로 난수
+            normal = set(idents)
+            extra = [x for x in code_identifiers(src, keep_all=True) if x not in normal]
+            for special, cap in (("kw", KW_PER_FILE), ("short", SHORT_PER_FILE)):
+                if not cap:
+                    continue
+                pool = [x for x in extra if (x[2] in KEYWORDS) == (special == "kw")]
+                xrng = random.Random(f"{special}:{rel}")
+                picks += sorted((ln, col, w, w, col, cap, special)
+                                for ln, col, w in xrng.sample(pool, min(cap * 3, len(pool))))
+        kept_by = {None: 0, "qual": 0, "kw": 0, "short": 0, "rescue": 0}
         lang = "c" if rel.endswith(".c") else "cpp"
         cd.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": src}})
         while cd.recv().get("method") != "textDocument/publishDiagnostics":
             pass
         ver, kept = 1, 0
+
+        def complete(ln, col, k, w):
+            nonlocal ver
+            cur = lines[ln][:col] + w[:k]
+            text = "\n".join(lines[:ln] + [cur] + ([] if TOPDOWN else lines[ln + 1:]))
+            ver += 1
+            cd.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": ver},
+                                                 "contentChanges": [{"text": text}]})
+            t0 = time.perf_counter()
+            res = cd.req("textDocument/completion", {"textDocument": {"uri": uri},
+                                                     "position": {"line": ln, "character": col + k}})
+            ms = (time.perf_counter() - t0) * 1000
+            before = lines[max(0, ln - CTX_BEFORE):ln]
+            after = lines[ln + 1:ln + 1 + CTX_AFTER]
+            return candidates(res), ms, "\n".join(before + [cur + "<CURSOR>"] + after)
+
         for ln, col, w, gold, _, cap, special in picks:
+            new_kind = special in ("kw", "short")
             if kept_by[special] >= cap:
                 continue
             total_tried += 1
             lead = lines[ln][:col].rstrip()
-            kind = special or ("member" if lead.endswith((".", "->")) else "scope" if lead.endswith("::") else "ident")
+            pos_kind = "member" if lead.endswith((".", "->")) else "scope" if lead.endswith("::") else "ident"
+            kind = "qual" if special == "qual" else pos_kind
             rec = {"file": rel, "line": ln, "col": col, "gold": gold, "kind": kind, "levels": {}}
+            if new_kind:
+                rec["gclass"] = "keyword" if special == "kw" else "short"
+            after_src = "\n".join([lines[ln][col + len(w):]] + lines[ln + 1:ln + 4])
             ok = True
-            for k in (QUAL_PREFIXES if special == "qual" else PREFIXES):
+            levels = (QUAL_PREFIXES if special == "qual" else [k for k in PREFIXES if k < len(w)] if new_kind else PREFIXES)
+            for k in levels:
                 if k >= len(w):
                     ok = False
                     break
-                cur = lines[ln][:col] + w[:k]
-                text = "\n".join(lines[:ln] + [cur] + ([] if TOPDOWN else lines[ln + 1:]))
-                ver += 1
-                cd.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": ver},
-                                                     "contentChanges": [{"text": text}]})
-                t0 = time.perf_counter()
-                res = cd.req("textDocument/completion", {"textDocument": {"uri": uri},
-                                                         "position": {"line": ln, "character": col + k}})
-                ms = (time.perf_counter() - t0) * 1000
-                cands = candidates(res)
+                cands, ms, state = complete(ln, col, k, w)
                 names = [c["name"] for c in cands]
-                if gold not in names:
-                    if special == "qual":  # clangd 가 결과 상한(300)에서 잘랐다. 들어온 글자 수만 남긴다
+                g = resolve_gold(w, cands, after_src) if special == "kw" else gold
+                if g is None or g not in names:
+                    if special is not None or RESCUE_PER_FILE:  # 새 부류·qual·구제: 그 단계만 건너뛴다
+                        ok = special is not None and ok
+                        if special is None:
+                            ok = False
                         continue
                     ok = False
                     break
-                before = lines[max(0, ln - CTX_BEFORE):ln]
-                after = lines[ln + 1:ln + 1 + CTX_AFTER]
-                state = "\n".join(before + [cur + "<CURSOR>"] + after)
+                if special == "kw":
+                    rec["gold"] = g  # 스니펫 변형이면 열쇠(라벨)가 정답
                 rec["levels"][str(k)] = {"cands": cands, "clangd_ms": ms, "state": state}
-            if ok and rec["levels"]:
-                out.write(json.dumps(rec) + "\n")
-                kept += 1
-                kept_by[special] += 1
-                total_kept += 1
+            if special is None and not ok:
+                if not (RESCUE_PER_FILE and rec["levels"] and kept_by["rescue"] < RESCUE_PER_FILE):
+                    continue
+                rec["rescued"] = True
+                bucket = "rescue"
+            else:
+                bucket = special
+            if not rec["levels"]:
+                continue
+            if FULL_LEVEL and special != "qual":  # 이름을 끝까지 친 단계: 더 긴 다른 후보가 있을 때만
+                cands, ms, state = complete(ln, col, len(w), w)
+                g = resolve_gold(w, cands, after_src) if special == "kw" else gold
+                if g is not None and g in [c["name"] for c in cands] and has_longer(w, cands):
+                    rec["levels"][str(len(w))] = {"cands": cands, "clangd_ms": ms, "state": state}
+                    rec["full_k"] = str(len(w))
+                    extra_kept["full"] += 1
+            out.write(json.dumps(rec) + "\n")
+            kept += 1
+            kept_by[bucket] += 1
+            total_kept += 1
+            if bucket in extra_kept:
+                extra_kept[bucket] += 1
         cd.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         print(f"{rel}: 유효 {kept}개", flush=True)
     cd.close()
-    print(f"시도 {total_tried}, 유효 {total_kept} (정답이 후보에 없거나 너무 짧아 제외 {total_tried - total_kept})")
+    print(f"시도 {total_tried}, 유효 {total_kept} (정답이 후보에 없거나 너무 짧아 제외 {total_tried - total_kept}) | "
+          f"추가: 키워드 {extra_kept['kw']}, 짧은 이름 {extra_kept['short']}, 구제 {extra_kept['rescue']}, "
+          f"다 친 단계 {extra_kept['full']}, 키워드 변형 미결 단계 {unresolved['n']}")
 
 
 def jev(out_dir):
