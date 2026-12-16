@@ -1,4 +1,4 @@
-# 설치 안내 (셀프호스트, v0.3)
+# 설치 안내 (셀프호스트, v0.4)
 
 [English](INSTALL.md)
 
@@ -8,7 +8,7 @@ clangd Rerank 는 두 개의 로컬 모델 서버와 VS Code 확장으로 이루
 |---|---|---|
 | **Sorter** 서버 (포트 8009) | clangd 후보 재정렬 | Kev 프레임워크 + 어댑터 `kev-0.8b-clangd-v5` (64MB) |
 | **Namer** 서버 (포트 8010) | 선언 자리 이름 제안 (선택) | llama.cpp + Qwen2.5-Coder-7B Q8_0 GGUF (8GB) |
-| VS Code 확장 | clangd 를 프록시로 감싼다 | `clangd-rerank-0.3.0.vsix`, python3 |
+| VS Code 확장 | clangd 를 프록시로 감싼다 | `clangd-rerank-0.4.0.vsix`, python3 |
 
 ## 1. 요구 사항
 
@@ -24,7 +24,7 @@ clangd Rerank 는 두 개의 로컬 모델 서버와 VS Code 확장으로 이루
 git clone https://github.com/Bartimaeus-han/clangd-rerank.git
 cd clangd-rerank
 # Sorter 어댑터는 저장소에 없다. GitHub Release 자산 kev-0.8b-clangd-v5.tar.gz 를 받아 models/ 아래에 푼다.
-curl -LO https://github.com/Bartimaeus-han/clangd-rerank/releases/download/v0.3.0/kev-0.8b-clangd-v5.tar.gz
+curl -LO https://github.com/Bartimaeus-han/clangd-rerank/releases/download/v0.4.0/kev-0.8b-clangd-v5.tar.gz
 mkdir -p models && tar -xzf kev-0.8b-clangd-v5.tar.gz -C models   # → models/kev-0.8b-clangd-v5/
 ```
 
@@ -78,7 +78,7 @@ ext/kev/.venv/bin/python scripts/gen_server.py --port 8010 --model Qwen/Qwen2.5-
 ## 5. VS Code 확장
 
 ```bash
-code --install-extension clangd-rerank-0.3.0.vsix     # 원격 창이면 원격 쪽에 설치된다
+code --install-extension clangd-rerank-0.4.0.vsix     # 원격 창이면 원격 쪽에 설치된다
 ```
 
 설정 (`settings.json`, 원격이면 원격 설정):
@@ -114,4 +114,4 @@ code --install-extension clangd-rerank-0.3.0.vsix     # 원격 창이면 원격 
 - 재정렬이 안 됨: 프록시 로그에 `rerank skipped: ... timeout` 이 반복되면 서버 워밍업이 안 된 것이다. 자동완성을 두세 번 더 열거나 `serve_kev.sh` 로 띄운다.
 - ✦ 항목이 안 뜸: `generateUrl` 이 비었거나 Namer 서버가 안 떠 있는 경우. 로그의 `gen skipped:` 줄을 본다.
 - GPU 메모리 부족: Namer 를 Q5_K_M 이나 HF 1.5B 로 내리거나 끈다.
-- 서버를 끈 채로 두면 자동완성이 오히려 느려질 수 있다 (WSL mirrored 네트워크에서는 안 듣는 포트 연결이 거부되지 않고 시간 초과까지 멈춘다). 안 쓸 때는 확장을 Disable 한다.
+- 서버가 꺼져 있으면 프록시가 2번 연속 실패한 뒤 20초 동안 그 서버를 건너뛴다(`RERANK_BACKOFF`). 그래서 clangd 순정만큼 빠르다. (v0.3 까지는 WSL mirrored 네트워크에서 안 듣는 포트 연결이 시간 초과까지 멈춰 오히려 느려졌다.)

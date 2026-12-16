@@ -2,8 +2,14 @@
   "name": "clangd-rerank",
   "displayName": "clangd Rerank",
   "description": "Reorders clangd completion items with a small local model (Sorter) and proposes names at declaration sites (Namer) through an LSP proxy. The preselected item is right 3x more often.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "bartimaeus",
+  "icon": "icon.png",
+  "preview": true,
+  "galleryBanner": {
+    "color": "#1E222A",
+    "theme": "dark"
+  },
   "license": "MIT",
   "engines": {
     "vscode": "^1.85.0"

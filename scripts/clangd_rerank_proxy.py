@@ -19,9 +19,9 @@ VS Code 설정: "clangd.path": "<이 파일>", "clangd.arguments": [...] (인자
   RERANK_CAND_KEY   insert(기본): 실제로 들어가는 글(한정자 포함)이 다르면 다른 후보로 보내 모델이 고르게 한다
                     (std::string / std::pmr::string). Sorter v5 가 이 형식으로 학습됐고, v4 도 이쪽이 더 낫다(신선셋 83.9→86.2%).
                     name: 같은 이름 후보를 하나로 묶는다(옛 방식; 묶음 안에서는 clangd 순서).
-  RERANK_SNIPPET_KEY 1(기본): 스니펫 후보(if/for/while/new/delete ...)의 열쇠를 라벨(구조 설명)로 한다. 범위 for 와 일반 for 처럼
-                    이름이 같아도 들어가는 구조가 다르면 다른 후보다. Sorter v6 가 이 형식으로 학습됐다(eval_rerank.py EVAL_SNIPPET_KEY 와 같아야 함).
-                    0: 옛 방식('for' 하나로 합침, v5 이하).
+  RERANK_SNIPPET_KEY 0(기본): 옛 방식 — 스니펫도 이름('for')으로 열쇠를 만든다. Sorter v5 가 이 형식으로 학습됐다.
+                    1: 스니펫 후보(if/for/while/new/delete ...)의 열쇠를 라벨(구조 설명)로 한다(범위 for / 일반 for 를 따로).
+                    실험 모델 Sorter v6 를 쓸 때는 1 (eval_rerank.py EVAL_SNIPPET_KEY 와 같아야 함).
   RERANK_BACKOFF    초. 모델·생성 서버가 연달아 2번 실패(연결 거부·시간 초과)하면 이 시간 동안 호출을 건너뛴다 (기본 20).
                     서버를 안 띄웠을 때 요청마다 시간 초과를 기다려 clangd 보다 느려지는 것을 막는다(WSL mirrored 네트워크는 연결 거부 대신 멈춤).
   RERANK_SKIP3_TYPED 친 글자 수가 이 값 이상이면 3단계를 건너뛰고 2단계 순서만 쓴다 (기본 0 = 항상 3단계; 2차 모델은 2글자에서도 2단계보다 8~9%p 높았다)
@@ -44,7 +44,7 @@ LOG = os.environ.get("RERANK_LOG")
 STATS = os.environ.get("RERANK_STATS")
 SKIP3_TYPED = int(os.environ.get("RERANK_SKIP3_TYPED", "0"))
 CAND_KEY = os.environ.get("RERANK_CAND_KEY", "insert")
-SNIPPET_KEY = os.environ.get("RERANK_SNIPPET_KEY", "1") == "1"
+SNIPPET_KEY = os.environ.get("RERANK_SNIPPET_KEY", "0") == "1"
 INSTRUCTIONS = "C++ code with a <CURSOR> marker. Which identifier will the programmer most likely type at <CURSOR>?"
 
 GEN_URL = os.environ.get("RERANK_GEN_URL", "").rstrip("/")   # 비면 생성 끔

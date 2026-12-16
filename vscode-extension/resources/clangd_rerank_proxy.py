@@ -19,6 +19,11 @@ VS Code 설정: "clangd.path": "<이 파일>", "clangd.arguments": [...] (인자
   RERANK_CAND_KEY   insert(기본): 실제로 들어가는 글(한정자 포함)이 다르면 다른 후보로 보내 모델이 고르게 한다
                     (std::string / std::pmr::string). Sorter v5 가 이 형식으로 학습됐고, v4 도 이쪽이 더 낫다(신선셋 83.9→86.2%).
                     name: 같은 이름 후보를 하나로 묶는다(옛 방식; 묶음 안에서는 clangd 순서).
+  RERANK_SNIPPET_KEY 0(기본): 옛 방식 — 스니펫도 이름('for')으로 열쇠를 만든다. Sorter v5 가 이 형식으로 학습됐다.
+                    1: 스니펫 후보(if/for/while/new/delete ...)의 열쇠를 라벨(구조 설명)로 한다(범위 for / 일반 for 를 따로).
+                    실험 모델 Sorter v6 를 쓸 때는 1 (eval_rerank.py EVAL_SNIPPET_KEY 와 같아야 함).
+  RERANK_BACKOFF    초. 모델·생성 서버가 연달아 2번 실패(연결 거부·시간 초과)하면 이 시간 동안 호출을 건너뛴다 (기본 20).
+                    서버를 안 띄웠을 때 요청마다 시간 초과를 기다려 clangd 보다 느려지는 것을 막는다(WSL mirrored 네트워크는 연결 거부 대신 멈춤).
   RERANK_SKIP3_TYPED 친 글자 수가 이 값 이상이면 3단계를 건너뛰고 2단계 순서만 쓴다 (기본 0 = 항상 3단계; 2차 모델은 2글자에서도 2단계보다 8~9%p 높았다)
 
 동작: 에디터 -> 프록시 -> clangd 는 그대로 전달. clangd -> 에디터 중 completion 응답은
@@ -39,6 +44,7 @@ LOG = os.environ.get("RERANK_LOG")
 STATS = os.environ.get("RERANK_STATS")
 SKIP3_TYPED = int(os.environ.get("RERANK_SKIP3_TYPED", "0"))
 CAND_KEY = os.environ.get("RERANK_CAND_KEY", "insert")
+SNIPPET_KEY = os.environ.get("RERANK_SNIPPET_KEY", "0") == "1"
 INSTRUCTIONS = "C++ code with a <CURSOR> marker. Which identifier will the programmer most likely type at <CURSOR>?"
 
 GEN_URL = os.environ.get("RERANK_GEN_URL", "").rstrip("/")   # 비면 생성 끔
@@ -47,6 +53,30 @@ GEN_N = int(os.environ.get("RERANK_GEN_N", "3"))
 GEN_MAX_LINES = int(os.environ.get("RERANK_GEN_MAX_LINES", "3000"))  # 생성 서버에 보내는 커서 앞 최대 줄 수(서버가 앞부분을 선언 요약으로 줄인다)
 
 STAGE3 = os.environ.get("RERANK_STAGE3", "1") != "0"
+BACKOFF = float(os.environ.get("RERANK_BACKOFF", "20"))
+
+
+class Breaker:
+    """서버가 연달아 실패하면 BACKOFF 초 동안 부르지 않는다(꺼진 서버를 매번 기다리지 않게). 시간이 지나면 한 번 다시 시도한다."""
+
+    def __init__(self, name):
+        self.name, self.fails, self.until = name, 0, 0.0
+
+    def open(self):
+        return time.monotonic() < self.until
+
+    def ok(self):
+        self.fails = 0
+
+    def fail(self):
+        self.fails += 1
+        if self.fails >= 2 and BACKOFF > 0:
+            self.until = time.monotonic() + BACKOFF
+            self.fails = 0
+            log(f"{self.name} server not responding; skipping it for {BACKOFF:.0f}s")
+
+
+rerank_breaker, gen_breaker = Breaker("rerank"), Breaker("gen")
 stage2 = None
 if os.environ.get("STAGE2_MODEL"):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -104,8 +134,15 @@ def generate_names(before, typed, existing):
     body = json.dumps({"prefix": before, "typed": typed, "n": GEN_N + 2}).encode()
     req = urllib.request.Request(GEN_URL + "/v1/gen", data=body, method="POST", headers={"content-type": "application/json"})
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=GEN_TIMEOUT) as r:
-        guesses = json.load(r)["guesses"]
+    if gen_breaker.open():
+        return []
+    try:
+        with urllib.request.urlopen(req, timeout=GEN_TIMEOUT) as r:
+            guesses = json.load(r)["guesses"]
+    except Exception:
+        gen_breaker.fail()
+        raise
+    gen_breaker.ok()
     ms = (time.perf_counter() - t0) * 1000
     names = [g for g in guesses if g not in existing][:GEN_N]
     log(f"gen {ms:.0f}ms typed={typed!r} -> {names}")
@@ -121,6 +158,8 @@ def cand_key(it):
     """후보 열쇠. name: 이름(filterText). insert: 들어가는 글에서 인자·템플릿을 뗀 것(한정자 포함, 예 std::pmr::string).
     학습 데이터 수집기(eval_rerank.py cand_key)와 같아야 한다."""
     name = it.get("filterText") or it["label"].strip()
+    if SNIPPET_KEY and it.get("kind") == 15:  # 스니펫: 구조(라벨)가 다르면 다른 후보
+        return it["label"].strip()
     if CAND_KEY != "insert":
         return name
     t = (it.get("textEdit") or {}).get("newText") or it.get("insertText") or name
@@ -233,10 +272,15 @@ def rerank(items, state):
                                  headers={"content-type": "application/json", "authorization": f"Bearer {API_KEY}"})
     t1 = time.perf_counter()
     try:
+        if rerank_breaker.open():
+            raise TimeoutError("server skipped (backoff)")
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             probs = json.load(r)["answers"]["next"]["probabilities"]
+        rerank_breaker.ok()
     except Exception as e:  # 3단계 실패·시간 초과: 2단계 순서라도 돌려준다
-        log(f"stage3 skipped: {type(e).__name__} {e}; stage2 order used")
+        if "backoff" not in str(e):
+            rerank_breaker.fail()
+            log(f"stage3 skipped: {type(e).__name__} {e}; stage2 order used")
         if stage2 is None:
             return None, info
         info["orders"]["final"] = head + tail
@@ -291,13 +335,24 @@ def site_close(key, text, force=False):
     gold = qual if CAND_KEY == "insert" else qual.rsplit("::", 1)[-1]
     with open(STATS, "a") as f:
         for typed_len, orders in sorted(s["levels"].items()):
-            rank = {k: (o.index(gold) + 1 if gold in o else None) for k, o in orders.items()}
+            rank = {k: rank_of(o, gold) for k, o in orders.items()}
             rec = {"t": int(s["t"]), "file": name, "line": line, "typed": typed_len, "gold": gold, "n": len(orders["clangd"]), "rank": rank}
             if qual != gold:
                 rec["ins"] = qual
             if s.get("kind") == "gen":  # 생성 자리: 제안 목록과 '드롭다운에서 실제 고른 이름'(없으면 무시한 것) 도 남긴다
                 rec.update(kind="gen", gen=orders.get("gen", []), accepted=s.get("accepted"))
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def rank_of(order, gold):
+    """순서 목록에서 정답의 순위(1부터). 스니펫 열쇠(예 'for (init-statement; ...)')는 쓴 글(for)로 시작하면 정답으로 본다."""
+    if gold in order:
+        return order.index(gold) + 1
+    if SNIPPET_KEY:
+        for i, k in enumerate(order):
+            if k.startswith(gold) and len(k) > len(gold) and not (k[len(gold)].isalnum() or k[len(gold)] in "_:"):
+                return i + 1
+    return None
 
 
 def sites_on_change(uri, changes):

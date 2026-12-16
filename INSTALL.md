@@ -1,4 +1,4 @@
-# Install (self-hosted, v0.3)
+# Install (self-hosted, v0.4)
 
 [한국어](INSTALL.ko.md)
 
@@ -9,7 +9,7 @@ code does not leave your machine.
 |---|---|---|
 | **Sorter** server (port 8009) | reorders clangd's candidates | Kev framework + adapter `kev-0.8b-clangd-v5` (64 MB) |
 | **Namer** server (port 8010) | name suggestions at declaration sites (optional) | llama.cpp + Qwen2.5-Coder-7B Q8_0 GGUF (8 GB) |
-| VS Code extension | wraps clangd with the proxy | `clangd-rerank-0.3.0.vsix`, python3 |
+| VS Code extension | wraps clangd with the proxy | `clangd-rerank-0.4.0.vsix`, python3 |
 
 ## 1. Requirements
 
@@ -25,7 +25,7 @@ code does not leave your machine.
 git clone https://github.com/Bartimaeus-han/clangd-rerank.git
 cd clangd-rerank
 # The Sorter adapter is not in git. Download the release asset and unpack it under models/.
-curl -LO https://github.com/Bartimaeus-han/clangd-rerank/releases/download/v0.3.0/kev-0.8b-clangd-v5.tar.gz
+curl -LO https://github.com/Bartimaeus-han/clangd-rerank/releases/download/v0.4.0/kev-0.8b-clangd-v5.tar.gz
 mkdir -p models && tar -xzf kev-0.8b-clangd-v5.tar.gz -C models   # → models/kev-0.8b-clangd-v5/
 ```
 
@@ -82,10 +82,10 @@ To keep the servers running after you close the SSH session, start them with `se
 
 ## 5. VS Code extension
 
-Download `clangd-rerank-0.3.0.vsix` from the [v0.3.0 release](https://github.com/Bartimaeus-han/clangd-rerank/releases/tag/v0.3.0), then:
+Download `clangd-rerank-0.4.0.vsix` from the [v0.4.0 release](https://github.com/Bartimaeus-han/clangd-rerank/releases/tag/v0.4.0), then:
 
 ```bash
-code --install-extension clangd-rerank-0.3.0.vsix     # in a remote window it installs on the remote side
+code --install-extension clangd-rerank-0.4.0.vsix     # in a remote window it installs on the remote side
 ```
 
 Settings (`settings.json`; remote settings for a remote window):
@@ -122,4 +122,4 @@ to do it by hand, run `clangd Rerank: Rewrite launcher and restart clangd`.
 - No reranking: if the proxy log keeps showing `rerank skipped: ... timeout`, the server is not warmed up yet. Open completion a few more times, or start it with `serve_kev.sh`.
 - No `✦` items: `generateUrl` is empty or the Namer server is not running. Look for `gen skipped:` in the log.
 - Out of GPU memory: switch Namer to Q5_K_M or HF 1.5B, or turn it off.
-- With the servers stopped, completion can get *slower* than plain clangd (with WSL mirrored networking, a connection to a port nobody listens on hangs until the timeout instead of failing fast). Disable the extension when the servers are off.
+- With the servers stopped, the proxy gives up on a server after two failures in a row and skips it for 20 s (`RERANK_BACKOFF`), so completion stays as fast as plain clangd. (Before v0.4 it could get *slower*: with WSL mirrored networking a connection to a port nobody listens on hangs until the timeout.)
